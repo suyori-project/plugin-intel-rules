@@ -1,0 +1,41 @@
+pack_id: anime_quality_rules
+name: Anime Quality Signals
+revision: "2026.01"
+domain: anime
+rules:
+  - signal_key: dual_audio
+    tier: preferred
+    score_delta_hint: 15
+    badges:
+      - Dual Audio
+    match_any_regex:
+      - "(?i)\\bdual[-_. ]?audio\\b"
+      - "(?i)\\bmulti[-_. ]?audio\\b"
+    exclude_regex:
+      - "(?i)\\bdub[-_. ]?only\\b"
+    metadata:
+      category: audio
+
+  - signal_key: hevc_10bit
+    tier: quality
+    score_delta_hint: 20
+    badges:
+      - 10-bit
+      - HEVC
+    match_all_regex:
+      - "(?i)\\b(hevc|x265|h\\.?265)\\b"
+      - "(?i)\\b(10[-_. ]?bit|hi10p?|main10)\\b"
+    required_attributes:
+      container: mkv
+    metadata:
+      category: video
+
+  - signal_key: remux_source
+    tier: archival
+    score_delta_hint: 30
+    badges:
+      - REMUX
+    match_any_regex:
+      - "(?i)\\bremux\\b"
+    metadata:
+      category: source

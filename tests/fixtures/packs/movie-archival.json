@@ -1,0 +1,24 @@
+{
+  "pack_id": "movie_archival_rules",
+  "name": "Movie Archival Signals",
+  "revision": "2026.01",
+  "domain": "movie",
+  "rules": [
+    {
+      "signal_key": "uhd_remux",
+      "tier": "archival",
+      "score_delta_hint": 35,
+      "badges": ["4K", "REMUX"],
+      "match_all_regex": [
+        "(?i)\\b(2160p|uhd)\\b",
+        "(?i)\\bremux\\b"
+      ],
+      "exclude_regex": [
+        "(?i)\\bcam\\b"
+      ],
+      "required_attributes": {
+        "hdr": "hdr10"
+      }
+    }
+  ]
+}
