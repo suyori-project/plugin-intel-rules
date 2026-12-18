@@ -2,19 +2,26 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http::Uri;
 use suyori_contracts::buffa::{EnumValue, MessageField};
+use suyori_contracts::buffa_types::google::protobuf::{ListValue, Struct, Value, value::Kind};
 use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
 use suyori_contracts::connectrpc::{ConnectRpcService, ErrorCode, Protocol};
 use suyori_contracts::suyori::common::v1::{CanonicalRef, MediaDomain};
 use suyori_contracts::suyori::plugin::v1::{
     AnalyzeCandidatesRequest, FetchRulePackRequest, GetReleaseIntelligenceCapabilitiesRequest,
-    ListRulePacksRequest, ReleaseCandidate, ReleaseIntelligencePluginServiceClient,
-    ReleaseProtocol,
+    ListRulePacksRequest, PluginServiceClient, ReleaseCandidate,
+    ReleaseIntelligencePluginServiceClient, ReleaseProtocol, ValidateConfigRequest,
 };
-use suyori_plugin_intel_rules::{IntelRulesConfig, build_router};
-use suyori_plugin_sdk::conformance::assert_plugin_conformance;
+use suyori_plugin_intel_rules::{
+    InlineRulePack, IntelRulesConfig, RulePackStore, build_axum_router, build_router,
+};
+use suyori_plugin_sdk::bind_axum;
+use suyori_plugin_sdk::conformance::{assert_plugin_conformance, assert_plugin_conformance_tcp};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 fn client_config() -> ClientConfig {
     let uri: Uri = "http://localhost".parse().expect("valid synthetic URI");
@@ -234,8 +241,6 @@ async fn rule_pack_listing_fetching_and_candidate_analysis() {
 
 #[test]
 fn inline_pack_validation_and_fallback_revision() {
-    use suyori_plugin_intel_rules::{InlineRulePack, RulePackStore};
-
     let valid = InlineRulePack {
         format: "yaml".to_owned(),
         content: r#"
@@ -289,4 +294,367 @@ rules:
         .to_owned(),
     };
     assert!(RulePackStore::load(None, &[empty_matcher]).is_err());
+}
+
+#[test]
+fn strict_schema_rejects_unknown_fields_in_yaml_and_json() {
+    let unknown_pack_field = InlineRulePack {
+        format: "yaml".to_owned(),
+        content: r#"
+pack_id: typo_pack
+name: Typo Pack
+domain: anime
+unknown_top_field: true
+rules:
+  - signal_key: flac
+    match_any_regex: ["(?i)\\bflac\\b"]
+"#
+        .to_owned(),
+    };
+    let err = RulePackStore::load(None, &[unknown_pack_field])
+        .expect_err("unknown top-level YAML field must fail loudly");
+    assert!(
+        err.to_string().contains("unknown_top_field"),
+        "error should name unknown field, got: {err}"
+    );
+
+    let unknown_rule_field = InlineRulePack {
+        format: "yaml".to_owned(),
+        content: r#"
+pack_id: typo_rule
+name: Typo Rule
+domain: anime
+rules:
+  - signal_key: hevc
+    score_delta: 20
+    match_any_regex: ["(?i)\\bhevc\\b"]
+"#
+        .to_owned(),
+    };
+    let err2 = RulePackStore::load(None, &[unknown_rule_field])
+        .expect_err("unknown rule-level YAML field must fail loudly");
+    assert!(
+        err2.to_string().contains("score_delta"),
+        "error should name unknown field, got: {err2}"
+    );
+
+    let unknown_json_field = InlineRulePack {
+        format: "json".to_owned(),
+        content: r#"{
+            "pack_id": "json_typo",
+            "name": "JSON Typo",
+            "rules": [
+                {
+                    "signal_key": "remux",
+                    "match_any_regex": ["(?i)\\bremux\\b"],
+                    "extra_typo": 123
+                }
+            ]
+        }"#
+        .to_owned(),
+    };
+    assert!(
+        RulePackStore::load(None, &[unknown_json_field]).is_err(),
+        "unknown JSON rule field must fail loudly"
+    );
+}
+
+#[tokio::test]
+async fn deep_validate_config_rejects_missing_dir_and_malformed_packs() {
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "suyori-intel-validate-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let bad_pack = tmp_dir.join("broken.yaml");
+    std::fs::write(
+        &bad_pack,
+        "pack_id: bad\nname: Bad\nrules:\n  - signal_key: x\n    typo_key: 1\n    match_any_regex: [\"a\"]\n",
+    )
+    .expect("write bad pack");
+
+    let svc = ConnectRpcService::new(build_router(IntelRulesConfig::default()));
+    let client = PluginServiceClient::new(ServiceTransport::new(svc), client_config());
+
+    // 1. Missing directory rejected via `pack_dir`.
+    let mut missing_fields = HashMap::new();
+    missing_fields.insert(
+        "pack_dir".to_owned(),
+        Value {
+            kind: Some(Kind::StringValue("/nonexistent/suyori/packs".to_owned())),
+            ..Default::default()
+        },
+    );
+    let missing_resp = client
+        .validate_config(ValidateConfigRequest {
+            config: MessageField::some(Struct {
+                fields: missing_fields.into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("validate missing pack_dir")
+        .into_view()
+        .to_owned_message();
+    assert!(!missing_resp.valid);
+    assert!(!missing_resp.errors.is_empty());
+
+    // 2. Directory containing a malformed pack (unknown field) rejected via `rule_packs_dir`.
+    let mut bad_dir_fields = HashMap::new();
+    bad_dir_fields.insert(
+        "rule_packs_dir".to_owned(),
+        Value {
+            kind: Some(Kind::StringValue(tmp_dir.display().to_string())),
+            ..Default::default()
+        },
+    );
+    let bad_dir_resp = client
+        .validate_config(ValidateConfigRequest {
+            config: MessageField::some(Struct {
+                fields: bad_dir_fields.into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("validate malformed dir")
+        .into_view()
+        .to_owned_message();
+    assert!(!bad_dir_resp.valid);
+    assert!(
+        bad_dir_resp.errors.iter().any(|e| e.contains("typo_key")),
+        "expected unknown field error, got {:?}",
+        bad_dir_resp.errors
+    );
+
+    // 3. Valid directory passes deep ValidateConfig cleanly.
+    let mut ok_fields = HashMap::new();
+    ok_fields.insert(
+        "pack_dir".to_owned(),
+        Value {
+            kind: Some(Kind::StringValue(packs_fixture_dir().display().to_string())),
+            ..Default::default()
+        },
+    );
+    let ok_resp = client
+        .validate_config(ValidateConfigRequest {
+            config: MessageField::some(Struct {
+                fields: ok_fields.into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("validate good dir")
+        .into_view()
+        .to_owned_message();
+    assert!(ok_resp.valid, "errors: {:?}", ok_resp.errors);
+    assert!(ok_resp.errors.is_empty());
+
+    // 4. `rule_pack_paths` validates explicit file lists and rejects missing files.
+    let mut paths_fields = HashMap::new();
+    paths_fields.insert(
+        "rule_pack_paths".to_owned(),
+        Value {
+            kind: Some(Kind::ListValue(Box::new(ListValue {
+                values: vec![Value {
+                    kind: Some(Kind::StringValue(
+                        packs_fixture_dir()
+                            .join("anime-quality.yaml")
+                            .display()
+                            .to_string(),
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))),
+            ..Default::default()
+        },
+    );
+    let paths_ok = client
+        .validate_config(ValidateConfigRequest {
+            config: MessageField::some(Struct {
+                fields: paths_fields.into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("validate rule_pack_paths")
+        .into_view()
+        .to_owned_message();
+    assert!(paths_ok.valid, "errors: {:?}", paths_ok.errors);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn title_inferred_attributes_match_rules_without_explicit_indexer_attributes() {
+    let custom_pack = InlineRulePack {
+        format: "yaml".to_owned(),
+        content: r#"
+pack_id: inferred_traits
+name: Inferred Technical Traits
+domain: any
+rules:
+  - signal_key: anime_group_hevc_flac
+    tier: archival
+    score_delta_hint: 25
+    badges: ["Inferred Anime"]
+    required_attributes:
+      container: mkv
+      video_codec: hevc
+      resolution: 1080p
+      release_group: ExampleGroup
+      audio_codec: flac
+      dual_audio: "true"
+  - signal_key: movie_remux_hdr10_truehd
+    tier: archival
+    score_delta_hint: 40
+    badges: ["Inferred Movie"]
+    required_attributes:
+      container: mkv
+      resolution: 2160p
+      source: remux
+      hdr: hdr10
+      audio_codec: truehd
+      release_group: ArchivalGrp
+"#
+        .to_owned(),
+    };
+
+    let config = IntelRulesConfig {
+        rule_packs_dir: Some(packs_fixture_dir()),
+        inline_packs: vec![custom_pack],
+        ..IntelRulesConfig::default()
+    };
+    let router = build_router(config);
+    let client = ReleaseIntelligencePluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(router)),
+        client_config(),
+    );
+
+    // Anime release with ZERO explicit attributes still matches container=mkv, video_codec=hevc, etc.
+    let anime_resp = client
+        .analyze_candidates(AnalyzeCandidatesRequest {
+            media: MessageField::some(CanonicalRef {
+                canonical_id: "01940000-0000-7000-8000-000000000010".to_owned(),
+                domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
+                ..Default::default()
+            }),
+            candidates: vec![candidate(
+                "inferred-anime",
+                "[ExampleGroup] Example Series - 01 [1080p HEVC 10-bit FLAC Dual-Audio].mkv",
+                &[],
+            )],
+            ..Default::default()
+        })
+        .await
+        .expect("analyze inferred anime")
+        .into_view()
+        .to_owned_message();
+
+    assert!(
+        anime_resp
+            .signals
+            .iter()
+            .any(|s| s.signal_key == "hevc_10bit"),
+        "hevc_10bit (requiring container=mkv) must match via inferred container"
+    );
+    assert!(
+        anime_resp
+            .signals
+            .iter()
+            .any(|s| s.signal_key == "anime_group_hevc_flac"),
+        "custom inferred anime attributes rule must match"
+    );
+
+    // Movie release with ZERO explicit attributes matches both movie_archival_rules (hdr=hdr10)
+    // and custom inferred attributes rule (source=remux, release_group=ArchivalGrp, audio_codec=truehd).
+    let movie_resp = client
+        .analyze_candidates(AnalyzeCandidatesRequest {
+            media: MessageField::some(CanonicalRef {
+                canonical_id: "01940000-0000-7000-8000-000000000011".to_owned(),
+                domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_MOVIE),
+                ..Default::default()
+            }),
+            candidates: vec![
+                candidate(
+                    "inferred-movie",
+                    "Example.Film.2024.2160p.UHD.BluRay.REMUX.HDR10.TrueHD-ArchivalGrp.mkv",
+                    &[],
+                ),
+                // Explicit attribute override (`hdr=sdr`) must win over title token `HDR10`.
+                candidate(
+                    "explicit-override",
+                    "Example.Film.2024.2160p.UHD.BluRay.REMUX.HDR10.TrueHD-ArchivalGrp.mkv",
+                    &[("hdr", "sdr")],
+                ),
+            ],
+            ..Default::default()
+        })
+        .await
+        .expect("analyze inferred movie")
+        .into_view()
+        .to_owned_message();
+
+    let inferred_keys: Vec<&str> = movie_resp
+        .signals
+        .iter()
+        .filter(|s| s.candidate_id == "inferred-movie")
+        .map(|s| s.signal_key.as_str())
+        .collect();
+    assert!(inferred_keys.contains(&"uhd_remux"));
+    assert!(inferred_keys.contains(&"movie_remux_hdr10_truehd"));
+
+    assert!(
+        !movie_resp
+            .signals
+            .iter()
+            .any(|s| s.candidate_id == "explicit-override"),
+        "explicit attribute hdr=sdr must override title inference"
+    );
+}
+
+#[tokio::test]
+async fn axum_router_serves_healthz_and_conformance() {
+    let router = build_axum_router(IntelRulesConfig {
+        rule_packs_dir: Some(packs_fixture_dir()),
+        ..IntelRulesConfig::default()
+    });
+    let bound = bind_axum("127.0.0.1:0".parse().expect("addr"), router)
+        .await
+        .expect("bind axum");
+    let addr = bound.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = bound
+            .serve_until(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    assert_plugin_conformance_tcp(addr)
+        .await
+        .expect("axum TCP conformance");
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect /healthz");
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write /healthz request");
+    let mut raw_resp = String::new();
+    stream
+        .read_to_string(&mut raw_resp)
+        .await
+        .expect("read /healthz response");
+    assert!(raw_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(raw_resp.contains("\"state\":\"healthy\""));
+
+    let _ = tx.send(());
+    let _ = server.await;
 }

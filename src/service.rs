@@ -18,7 +18,7 @@ use suyori_contracts::suyori::plugin::v1::{
 use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginLifecycle};
 
 use crate::IntelRulesError;
-use crate::config::{IntelRulesConfig, validate_declarative_config};
+use crate::config::{IntelRulesConfig, validate_declarative_config_with_fallback};
 use crate::engine::RulePackStore;
 
 /// Canonical Suyori plugin manifest identifier for declarative release intelligence rules.
@@ -27,6 +27,7 @@ pub const PLUGIN_ID: &str = "intel_rules";
 #[derive(Debug)]
 struct IntelRulesInner {
     manifest: PluginManifest,
+    config: IntelRulesConfig,
     store: RulePackStore,
     load_warning: Option<String>,
 }
@@ -41,12 +42,17 @@ pub struct IntelRulesPlugin {
 impl IntelRulesPlugin {
     /// Construct a validated plugin instance, loading and compiling all configured rule packs.
     pub fn try_new(config: IntelRulesConfig) -> Result<Self, IntelRulesError> {
-        let store = RulePackStore::load(config.rule_packs_dir.as_deref(), &config.inline_packs)?;
+        let store = RulePackStore::load_with_paths(
+            config.rule_packs_dir.as_deref(),
+            &config.rule_pack_paths,
+            &config.inline_packs,
+        )?;
         let manifest = build_manifest()?;
 
         Ok(Self {
             inner: Arc::new(IntelRulesInner {
                 manifest,
+                config,
                 store,
                 load_warning: None,
             }),
@@ -56,8 +62,9 @@ impl IntelRulesPlugin {
     /// Construct a plugin instance without panicking, recording any rule-pack load issue as
     /// degraded health state if present.
     pub(crate) fn new_infallible(config: IntelRulesConfig) -> Self {
-        let (store, load_warning) = match RulePackStore::load(
+        let (store, load_warning) = match RulePackStore::load_with_paths(
             config.rule_packs_dir.as_deref(),
+            &config.rule_pack_paths,
             &config.inline_packs,
         ) {
             Ok(store) => (store, None),
@@ -71,6 +78,7 @@ impl IntelRulesPlugin {
         Self {
             inner: Arc::new(IntelRulesInner {
                 manifest,
+                config,
                 store,
                 load_warning,
             }),
@@ -99,7 +107,11 @@ impl PluginLifecycle for IntelRulesPlugin {
     }
 
     async fn validate_config(&self, config: Option<&Struct>) -> ConfigValidation {
-        validate_declarative_config(config)
+        validate_declarative_config_with_fallback(
+            config,
+            self.inner.config.rule_packs_dir.as_deref(),
+            &self.inner.config.rule_pack_paths,
+        )
     }
 }
 
