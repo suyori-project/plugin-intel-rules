@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 use suyori_contracts::suyori::common::v1::MediaDomain;
 use suyori_contracts::suyori::plugin::v1::ReleaseCandidate;
 
+use super::bands::Bands;
 use crate::IntelRulesError;
-use crate::attributes::resolve_candidate_attribute;
+use crate::attributes::Attributes;
 use crate::engine::CompiledRulePack;
 
 const MAX_REGEX_SIZE_BYTES: usize = 1 << 20;
@@ -41,6 +42,7 @@ struct RawRule {
     required_attributes: BTreeMap<String, String>,
     #[serde(default)]
     attribute_choices: BTreeMap<String, Vec<String>>,
+    numeric_ranges: Option<Bands>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
 }
@@ -69,11 +71,16 @@ pub(crate) struct CompiledRule {
     exclude_regex: Vec<Regex>,
     required_attributes: BTreeMap<String, String>,
     attribute_choices: BTreeMap<String, Vec<String>>,
+    numeric_ranges: Option<Bands>,
     pub(crate) metadata: BTreeMap<String, String>,
 }
 
 impl CompiledRule {
-    pub(crate) fn matches(&self, candidate: &ReleaseCandidate) -> bool {
+    pub(super) fn matches<'a>(
+        &self,
+        candidate: &'a ReleaseCandidate,
+        attributes: &mut Attributes<'a>,
+    ) -> bool {
         let title = candidate.title.as_str();
 
         if self.exclude_regex.iter().any(|re| re.is_match(title)) {
@@ -88,21 +95,17 @@ impl CompiledRule {
             return false;
         }
 
-        for (req_key, req_val) in &self.required_attributes {
-            let actual = resolve_candidate_attribute(candidate, req_key);
-            match actual {
-                Some(v) if v.trim().eq_ignore_ascii_case(req_val.trim()) => {}
-                _ => return false,
-            }
-        }
-
-        self.attribute_choices.iter().all(|(key, values)| {
-            resolve_candidate_attribute(candidate, key).is_some_and(|actual| {
-                values
-                    .iter()
-                    .any(|v| actual.trim().eq_ignore_ascii_case(v.trim()))
-            })
-        })
+        self.numeric_ranges
+            .as_ref()
+            .is_none_or(|bands| bands.matches(candidate))
+            && self
+                .required_attributes
+                .iter()
+                .all(|(key, value)| attributes.matches(candidate, key, std::slice::from_ref(value)))
+            && self
+                .attribute_choices
+                .iter()
+                .all(|(key, choices)| attributes.matches(candidate, key, choices))
     }
 }
 
@@ -205,14 +208,24 @@ pub(super) fn compile_pack(
                 "pack `{pack_id}` rule[{idx}] has empty or conflicting attribute choices"
             )));
         }
-        if raw_rule.match_all_regex.is_empty()
+        if raw_rule
+            .numeric_ranges
+            .as_ref()
+            .is_some_and(|bands| !bands.valid())
+        {
+            return Err(IntelRulesError::RulePack(format!(
+                "pack `{pack_id}` rule[{idx}] has empty or invalid numeric ranges"
+            )));
+        }
+        if raw_rule.numeric_ranges.is_none()
+            && raw_rule.match_all_regex.is_empty()
             && raw_rule.match_any_regex.is_empty()
             && raw_rule.required_attributes.is_empty()
             && raw_rule.attribute_choices.is_empty()
         {
             return Err(IntelRulesError::RulePack(format!(
                 "pack `{pack_id}` rule `{signal_key}` must specify at least one matcher \
-                 (match_all_regex, match_any_regex, required_attributes, or attribute_choices)"
+                 (match_all_regex, match_any_regex, required_attributes, attribute_choices or numeric_ranges)"
             )));
         }
 
@@ -238,6 +251,7 @@ pub(super) fn compile_pack(
             exclude_regex,
             required_attributes: raw_rule.required_attributes,
             attribute_choices: raw_rule.attribute_choices,
+            numeric_ranges: raw_rule.numeric_ranges,
             metadata: raw_rule.metadata,
         });
     }

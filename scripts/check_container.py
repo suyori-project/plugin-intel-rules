@@ -58,6 +58,16 @@ class Service:
         return self.request(INTEL + "ListRulePacks", {})["packs"]
 
 
+def check_revisions(service, packs):
+    for item in packs:
+        name = item["packId"]
+        result = service.request(INTEL + "FetchRulePack", {"packId": name})
+        assert result["descriptor"] == item and result["format"] == "yaml"
+        content = base64.b64decode(result["content"], validate=True)
+        assert content == (ROOT / "packs" / f"{name}.yaml").read_bytes()
+        assert "sha256:" + hashlib.sha256(content).hexdigest() == item["revision"]
+
+
 def verify_bundles(service):
     assert service.request(BASE + "GetManifest", {})["manifest"]["id"] == "intel_rules"
     capabilities = service.request(INTEL + "GetReleaseIntelligenceCapabilities", {})[
@@ -74,13 +84,7 @@ def verify_bundles(service):
         "shows-trash",
         "tv-safe-compat",
     ]
-    for item in packs:
-        name = item["packId"]
-        result = service.request(INTEL + "FetchRulePack", {"packId": name})
-        assert result["descriptor"] == item and result["format"] == "yaml"
-        content = base64.b64decode(result["content"], validate=True)
-        assert content == (ROOT / "packs" / f"{name}.yaml").read_bytes()
-        assert "sha256:" + hashlib.sha256(content).hexdigest() == item["revision"]
+    check_revisions(service, packs)
     print("Verified manifest, capabilities and four byte-exact pack revisions")
 
     # Title and attributes observed from Prowlarr v1 with a controlled feed.
@@ -134,6 +138,101 @@ def verify_bundles(service):
     assert signals[-1]["metadata"]["pack_id"] == "tv-safe-compat"
     assert not service.analyze("UNSPECIFIED", [movie])
     print("Verified deterministic domain-separated signals and ID preservation")
+
+
+def verify_quality(service):
+    packs = service.list_packs()
+    assert [p["packId"] for p in packs] == [
+        "anime_preservation",
+        "quality_balanced",
+        "tv_safe_hdr",
+    ]
+    check_revisions(service, packs)
+    revisions = {p["packId"]: p["revision"] for p in packs}
+
+    anime = {
+        "candidateId": "a",
+        "title": "[Group] Example - 07",
+        "audioLanguages": ["ja", "en"],
+        "subtitleLanguages": ["eng"],
+        "revisionTag": "v2",
+        "perEpisodeSizeBytes": "314572800",
+        "bitrateKbps": 1500,
+    }
+    movies = [
+        {"candidateId": "m1", "title": "Example.DV.P5.mp4"},
+        {
+            "candidateId": "m2",
+            "title": "Example.DV.mp4",
+            "dolbyVisionProfile": "DOLBY_VISION_PROFILE_DV_HDR10",
+        },
+        {"candidateId": "m3", "title": "Unknown.DV.P8.mp4"},
+    ]
+    shows = [
+        {"candidateId": "s1", "title": "Series.S01E01.TS.LQ.REPACK"},
+        {"candidateId": "s2", "title": "Series.S01E02.ts", "tags": ["hardsub"]},
+        {
+            "candidateId": "s3",
+            "title": "Series.S01",
+            "isSeasonPack": True,
+            "sizeBytes": "1000000000",
+            "bitrateKbps": 3000,
+        },
+    ]
+    for domain, candidates, expected in [
+        (
+            "ANIME",
+            [anime],
+            [
+                ("a", "preservation_japanese", "audio", 16, "Japanese audio"),
+                (
+                    "a",
+                    "preservation_english_subs",
+                    "subtitles",
+                    10,
+                    "English subtitles",
+                ),
+                ("a", "preservation_dual", "audio", 5, "Dual audio"),
+                ("a", "preservation_revision", "corrected", 4, "Updated edition"),
+                ("a", "quality_revision", "corrected", 8, "Revised"),
+                ("a", "quality_episode", "balanced", 6, "Balanced"),
+            ],
+        ),
+        (
+            "MOVIE",
+            movies,
+            [
+                ("m1", "tv_dv_only", "avoid", -120, "Dolby Vision required"),
+                ("m2", "tv_dv_hdr10", "compatible", 14, "HDR10 fallback"),
+            ],
+        ),
+        (
+            "SHOW",
+            shows,
+            [
+                ("s1", "quality_capture", "avoid", -150, "Camera capture"),
+                ("s1", "quality_low", "avoid", -60, "Low quality"),
+                ("s1", "quality_revision", "corrected", 8, "Revised"),
+                ("s2", "quality_hardsub", "limited", -40, "Burned-in subtitles"),
+            ],
+        ),
+    ]:
+        signals = service.analyze(domain, candidates)
+        assert signals == service.analyze(domain, candidates)
+        assert len(signals) == len(expected), signals
+        for signal, (ident, key, tier, score, badge) in zip(signals, expected):
+            assert signal["candidateId"] == ident and signal["signalKey"] == key, signal
+            assert signal["scoreDeltaHint"] == score and signal["tier"] == tier
+            assert signal["badges"] == [badge]
+            prefix = key.split("_", 1)[0]
+            pack = {
+                "tv": "tv_safe_hdr",
+                "preservation": "anime_preservation",
+                "quality": "quality_balanced",
+            }[prefix]
+            assert signal["metadata"]["pack_id"] == pack
+            assert signal["metadata"]["pack_revision"] == revisions[pack]
+    print("Verified three optional revisions and 12 deterministic quality signals")
 
 
 def verify_local(service, file, restart):
@@ -196,6 +295,13 @@ def main():
         verify_bundles(service)
         restart()
         verify_bundles(service)
+
+    with start(
+        "-e", "RULES_PACK_BUNDLES=quality_balanced,anime_preservation,tv_safe_hdr"
+    ) as (service, restart):
+        verify_quality(service)
+        restart()
+        verify_quality(service)
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)

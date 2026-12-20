@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_PACKS: usize = 32;
-const BUNDLES: &[(&str, &str)] = &[
+const DEFAULTS: &[(&str, &str)] = &[
     (
         "anime-quality",
         include_str!("../../packs/anime-quality.yaml"),
@@ -22,6 +22,18 @@ const BUNDLES: &[(&str, &str)] = &[
     ),
 ];
 
+const OPTIONAL: &[(&str, &str)] = &[
+    (
+        "quality_balanced",
+        include_str!("../../packs/quality_balanced.yaml"),
+    ),
+    (
+        "anime_preservation",
+        include_str!("../../packs/anime_preservation.yaml"),
+    ),
+    ("tv_safe_hdr", include_str!("../../packs/tv_safe_hdr.yaml")),
+];
+
 impl RulePackStore {
     /// Compile all selected sources together. Never silently shadow a pack with the same ID.
     pub(crate) fn configured(
@@ -33,13 +45,14 @@ impl RulePackStore {
             || !cfg.rule_pack_urls.is_empty()
             || !cfg.inline_packs.is_empty();
         let builtin = match cfg.bundled_packs.as_deref() {
-            None if !has_custom => BUNDLES.to_vec(),
+            None if !has_custom => DEFAULTS.to_vec(),
             None => Vec::new(),
             Some(ids) => ids
                 .iter()
                 .map(|id| {
-                    BUNDLES
+                    DEFAULTS
                         .iter()
+                        .chain(OPTIONAL)
                         .copied()
                         .find(|(key, _)| key == id)
                         .ok_or_else(|| IntelRulesError::Config("unknown bundled rule pack".into()))
