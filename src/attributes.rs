@@ -37,11 +37,12 @@ static RE_VIDEO_VP9: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r
 static RE_VIDEO_MPEG2: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bmpeg2\b"));
 
 static RE_RES_2160: LazyLock<Option<Regex>> =
-    LazyLock::new(|| compile_static(r"(?i)\b(2160p|4k|uhd)\b"));
+    LazyLock::new(|| compile_static(r"(?i)\b(2160p|4k|uhd|3840x2160)\b"));
 static RE_RES_1440: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\b1440p\b"));
 static RE_RES_1080: LazyLock<Option<Regex>> =
-    LazyLock::new(|| compile_static(r"(?i)\b(1080p|1080i|fhd)\b"));
-static RE_RES_720: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\b720p\b"));
+    LazyLock::new(|| compile_static(r"(?i)\b(1080p|1080i|fhd|1920x1080)\b"));
+static RE_RES_720: LazyLock<Option<Regex>> =
+    LazyLock::new(|| compile_static(r"(?i)\b(720p|1280x720)\b"));
 static RE_RES_576: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\b576p\b"));
 static RE_RES_480: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\b480p\b"));
 
@@ -63,6 +64,7 @@ static RE_HDR_DV: LazyLock<Option<Regex>> =
 static RE_HDR10_PLUS: LazyLock<Option<Regex>> =
     LazyLock::new(|| compile_static(r"(?i)(hdr10\+|hdr10[-_. ]?plus)"));
 static RE_HDR10: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bhdr(10)?\b"));
+static RE_SDR: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bsdr\b"));
 static RE_HDR_HLG: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bhlg\b"));
 
 static RE_DUAL_AUDIO: LazyLock<Option<Regex>> =
@@ -71,17 +73,20 @@ static RE_DUB_ONLY: LazyLock<Option<Regex>> =
     LazyLock::new(|| compile_static(r"(?i)\bdub[-_. ]?only\b"));
 
 static RE_AUDIO_TRUEHD: LazyLock<Option<Regex>> =
-    LazyLock::new(|| compile_static(r"(?i)\b(truehd|atmos)\b"));
+    LazyLock::new(|| compile_static(r"(?i)\btrue[-. ]?hd(?:[257]\.1)?\b"));
+static RE_AUDIO_MASTER: LazyLock<Option<Regex>> =
+    LazyLock::new(|| compile_static(r"(?i)\bdts[-. ]?hd[-. ]?ma(?:[257]\.1)?\b"));
 static RE_AUDIO_DTSHD: LazyLock<Option<Regex>> =
     LazyLock::new(|| compile_static(r"(?i)\b(dts[-_. ]?hd(?:[-_. ]?ma)?|dtshd)\b"));
 static RE_AUDIO_DTS: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bdts\b"));
 static RE_AUDIO_FLAC: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bflac\b"));
 static RE_AUDIO_OPUS: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\bopus\b"));
 static RE_AUDIO_EAC3: LazyLock<Option<Regex>> =
-    LazyLock::new(|| compile_static(r"(?i)(?:\b(?:e-?ac-?3|eac3|ddp)\b|dd\+)"));
+    LazyLock::new(|| compile_static(r"(?i)\b(?:(?:e-?ac-?3|ddp)(?:[257]\.\d)?\b|dd\+)"));
 static RE_AUDIO_AC3: LazyLock<Option<Regex>> =
     LazyLock::new(|| compile_static(r"(?i)\b(ac-?3|ac3|dd5\.?1)\b"));
-static RE_AUDIO_AAC: LazyLock<Option<Regex>> = LazyLock::new(|| compile_static(r"(?i)\baac\b"));
+static RE_AUDIO_AAC: LazyLock<Option<Regex>> =
+    LazyLock::new(|| compile_static(r"(?i)\baac(?:[257]\.\d)?\b"));
 
 static RE_BIT_10: LazyLock<Option<Regex>> =
     LazyLock::new(|| compile_static(r"(?i)\b(10[-_. ]?bit|hi10p?|main10)\b"));
@@ -95,6 +100,9 @@ pub fn resolve_candidate_attribute<'a>(
 ) -> Option<Cow<'a, str>> {
     let norm_key = req_key.trim().to_ascii_lowercase();
     if let Some(explicit) = lookup_explicit_attribute(candidate, &norm_key) {
+        if norm_key == "resolution" && explicit.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(Cow::Owned(format!("{explicit}p")));
+        }
         return Some(Cow::Borrowed(explicit));
     }
     infer_attribute(candidate, &norm_key)
@@ -107,7 +115,7 @@ fn lookup_explicit_attribute<'a>(
     let aliases: &[&str] = match norm_key {
         "hdr" | "hdr_profile" => &["hdr", "hdr_profile"],
         "release_group" | "group" => &["release_group", "group"],
-        "resolution" => &["resolution"],
+        "resolution" => &["resolution", "height"],
         "height" => &["height"],
         _ => &[norm_key],
     };
@@ -128,16 +136,24 @@ fn lookup_explicit_attribute<'a>(
 }
 
 fn infer_attribute<'a>(candidate: &'a ReleaseCandidate, norm_key: &str) -> Option<Cow<'a, str>> {
-    let title = candidate.title.as_str();
+    if matches!(norm_key, "release_group" | "group") {
+        return infer_release_group(&candidate.title).map(Cow::Borrowed);
+    }
+    let normalized;
+    let title = if candidate.title.contains('_') {
+        normalized = candidate.title.replace('_', " ");
+        normalized.as_str()
+    } else {
+        candidate.title.as_str()
+    };
     match norm_key {
         "container" => infer_container(title).map(Cow::Borrowed),
         "video_codec" => infer_video_codec(title).map(Cow::Borrowed),
         "resolution" => infer_resolution(title).map(|(res, _)| Cow::Borrowed(res)),
         "height" => infer_resolution(title).map(|(_, h)| Cow::Borrowed(h)),
-        "release_group" | "group" => infer_release_group(title).map(Cow::Borrowed),
         "source" => infer_source(title).map(Cow::Borrowed),
-        "hdr" | "hdr_profile" => Some(Cow::Borrowed(infer_hdr(title))),
-        "dual_audio" => Some(Cow::Borrowed(infer_dual_audio(candidate))),
+        "hdr" | "hdr_profile" => infer_hdr(title).map(Cow::Borrowed),
+        "dual_audio" => Some(Cow::Borrowed(infer_dual_audio(candidate, title))),
         "audio_codec" => infer_audio_codec(title).map(Cow::Borrowed),
         "bit_depth" => infer_bit_depth(title).map(Cow::Borrowed),
         _ => None,
@@ -231,25 +247,36 @@ fn infer_source(title: &str) -> Option<&'static str> {
     }
 }
 
-fn infer_hdr(title: &str) -> &'static str {
+fn infer_hdr(title: &str) -> Option<&'static str> {
     if matches_lazy(&RE_HDR_DV, title) {
-        "dolby_vision"
+        Some("dolby_vision")
     } else if matches_lazy(&RE_HDR10_PLUS, title) {
-        "hdr10_plus"
+        Some("hdr10_plus")
     } else if matches_lazy(&RE_HDR10, title) {
-        "hdr10"
+        Some("hdr10")
     } else if matches_lazy(&RE_HDR_HLG, title) {
-        "hlg"
+        Some("hlg")
+    } else if matches_lazy(&RE_SDR, title) {
+        Some("sdr")
     } else {
-        "sdr"
+        None
     }
 }
 
-fn infer_dual_audio(candidate: &ReleaseCandidate) -> &'static str {
-    if matches_lazy(&RE_DUB_ONLY, &candidate.title) {
+fn infer_dual_audio(candidate: &ReleaseCandidate, title: &str) -> &'static str {
+    if matches_lazy(&RE_DUB_ONLY, title) {
         return "false";
     }
-    if matches_lazy(&RE_DUAL_AUDIO, &candidate.title) || candidate.languages.len() >= 2 {
+    if matches_lazy(&RE_DUAL_AUDIO, title) || {
+        let mut langs = candidate
+            .languages
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("und"));
+        langs
+            .next()
+            .is_some_and(|first| langs.any(|l| !l.eq_ignore_ascii_case(first)))
+    } {
         "true"
     } else {
         "false"
@@ -259,6 +286,8 @@ fn infer_dual_audio(candidate: &ReleaseCandidate) -> &'static str {
 fn infer_audio_codec(title: &str) -> Option<&'static str> {
     if matches_lazy(&RE_AUDIO_TRUEHD, title) {
         Some("truehd")
+    } else if matches_lazy(&RE_AUDIO_MASTER, title) {
+        Some("dts-hd-ma")
     } else if matches_lazy(&RE_AUDIO_DTSHD, title) {
         Some("dts-hd")
     } else if matches_lazy(&RE_AUDIO_DTS, title) {
@@ -291,7 +320,7 @@ fn infer_bit_depth(title: &str) -> Option<&'static str> {
 fn infer_release_group(title: &str) -> Option<&str> {
     let trimmed = title.trim();
     if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(group) = rest.split(']').next().map(str::trim)
+        && let Some(group) = rest.split_once(']').map(|(name, _)| name.trim())
         && !group.is_empty()
         && group.len() <= 40
         && !group.chars().all(|c| c.is_ascii_digit())

@@ -20,6 +20,7 @@ use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginL
 use crate::IntelRulesError;
 use crate::config::{IntelRulesConfig, validate_declarative_config_with_fallback};
 use crate::engine::RulePackStore;
+use crate::refresh::Packs;
 
 /// Canonical Suyori plugin manifest identifier for declarative release intelligence rules.
 pub const PLUGIN_ID: &str = "intel_rules";
@@ -28,8 +29,7 @@ pub const PLUGIN_ID: &str = "intel_rules";
 struct IntelRulesInner {
     manifest: PluginManifest,
     config: IntelRulesConfig,
-    store: RulePackStore,
-    load_warning: Option<String>,
+    packs: Packs,
 }
 
 /// Declarative release intelligence plugin handler implementing [`PluginLifecycle`] and
@@ -42,47 +42,38 @@ pub struct IntelRulesPlugin {
 impl IntelRulesPlugin {
     /// Construct a validated plugin instance, loading and compiling all configured rule packs.
     pub fn try_new(config: IntelRulesConfig) -> Result<Self, IntelRulesError> {
-        let store = RulePackStore::load_with_paths(
-            config.rule_packs_dir.as_deref(),
-            &config.rule_pack_paths,
-            &config.inline_packs,
-        )?;
-        let manifest = build_manifest()?;
-
+        let packs = Packs::load(&config)?;
         Ok(Self {
             inner: Arc::new(IntelRulesInner {
-                manifest,
+                manifest: build_manifest()?,
                 config,
-                store,
-                load_warning: None,
+                packs,
             }),
         })
     }
 
-    /// Construct a plugin instance without panicking, recording any rule-pack load issue as
-    /// degraded health state if present.
+    /// Infallible router builders must still fail closed on invalid configuration.
     pub(crate) fn new_infallible(config: IntelRulesConfig) -> Self {
-        let (store, load_warning) = match RulePackStore::load_with_paths(
-            config.rule_packs_dir.as_deref(),
-            &config.rule_pack_paths,
-            &config.inline_packs,
-        ) {
-            Ok(store) => (store, None),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to load rule packs; starting with empty store");
-                (RulePackStore::default(), Some(err.to_string()))
+        Self::try_new(config).unwrap_or_else(|_| {
+            tracing::warn!("invalid rule pack configuration, analysis is disabled");
+            Self {
+                inner: Arc::new(IntelRulesInner {
+                    manifest: build_manifest().unwrap_or_else(|_| fallback_manifest()),
+                    config: IntelRulesConfig::default(),
+                    packs: Packs::disabled(),
+                }),
             }
-        };
-        let manifest = build_manifest().unwrap_or_else(|_| fallback_manifest());
+        })
+    }
 
-        Self {
-            inner: Arc::new(IntelRulesInner {
-                manifest,
-                config,
-                store,
-                load_warning,
-            }),
+    fn store(&self) -> Result<Arc<RulePackStore>, ConnectError> {
+        let snapshot = self.inner.packs.read(&self.inner.config);
+        if snapshot.store.total_rule_count() == 0 {
+            return Err(ConnectError::unavailable(
+                "no validated rule packs available",
+            ));
         }
+        Ok(snapshot.store)
     }
 }
 
@@ -92,17 +83,24 @@ impl PluginLifecycle for IntelRulesPlugin {
     }
 
     async fn health_check(&self) -> HealthReport {
-        let report = if let Some(warning) = &self.inner.load_warning {
-            HealthReport::degraded(format!("rule-pack fallback active: {warning}"))
+        let snapshot = self.inner.packs.read(&self.inner.config);
+        let report = if snapshot.store.total_rule_count() == 0 {
+            HealthReport::unhealthy("no validated rule packs available")
+        } else if snapshot.stale {
+            HealthReport::degraded("using the last validated rule packs")
         } else {
             HealthReport::healthy("ready")
         };
-
         report
-            .with_detail("loaded_packs", self.inner.store.pack_count().to_string())
+            .with_detail("loaded_packs", snapshot.store.pack_count().to_string())
             .with_detail(
                 "loaded_rules",
-                self.inner.store.total_rule_count().to_string(),
+                snapshot.store.total_rule_count().to_string(),
+            )
+            .with_detail("loaded_remote_packs", snapshot.loaded_remote.to_string())
+            .with_detail(
+                "configured_remote_packs",
+                self.inner.config.rule_pack_urls.len().to_string(),
             )
     }
 
@@ -152,7 +150,7 @@ impl ReleaseIntelligencePluginService for IntelRulesPlugin {
             .map(|m| m.domain)
             .unwrap_or_else(|| EnumValue::from(MediaDomain::MEDIA_DOMAIN_UNSPECIFIED));
 
-        let signals = self.inner.store.analyze(media_domain, &req.candidates);
+        let signals = self.store()?.analyze(media_domain, &req.candidates);
         Ok(Response::new(AnalyzeCandidatesResponse {
             signals,
             ..Default::default()
@@ -164,7 +162,7 @@ impl ReleaseIntelligencePluginService for IntelRulesPlugin {
         _ctx: RequestContext,
         _request: ServiceRequest<'_, ListRulePacksRequest>,
     ) -> ServiceResult<impl Encodable<ListRulePacksResponse> + Send + use<'a>> {
-        let packs = self.inner.store.list_descriptors();
+        let packs = self.store()?.list_descriptors();
         Ok(Response::new(ListRulePacksResponse {
             packs,
             ..Default::default()
@@ -182,10 +180,10 @@ impl ReleaseIntelligencePluginService for IntelRulesPlugin {
             return Err(ConnectError::invalid_argument("pack_id must not be empty"));
         }
 
-        let pack =
-            self.inner.store.get(pack_id).ok_or_else(|| {
-                ConnectError::not_found(format!("rule pack `{pack_id}` not found"))
-            })?;
+        let store = self.store()?;
+        let pack = store
+            .get(pack_id)
+            .ok_or_else(|| ConnectError::not_found(format!("rule pack `{pack_id}` not found")))?;
 
         Ok(Response::new(FetchRulePackResponse {
             descriptor: MessageField::some(pack.descriptor()),
