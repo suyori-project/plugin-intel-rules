@@ -1,5 +1,6 @@
 //! Declarative YAML/JSON rule-pack store and candidate evaluator.
 
+mod bands;
 mod compiler;
 mod sources;
 
@@ -165,12 +166,13 @@ impl RulePackStore {
     ) -> Vec<CandidateSignal> {
         let mut signals = Vec::new();
         for candidate in candidates {
+            let mut attributes = crate::attributes::Attributes::default();
             for pack in self.packs.values() {
                 if !pack.applies_to_domain(media_domain) {
                     continue;
                 }
                 for rule in &pack.rules {
-                    if !rule.matches(candidate) {
+                    if !rule.matches(candidate, &mut attributes) {
                         continue;
                     }
                     let mut meta: HashMap<String, String> = HashMap::new();

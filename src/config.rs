@@ -34,7 +34,7 @@ pub struct IntelRulesConfig {
     pub cache_dir: Option<PathBuf>,
     /// How often to recheck local and remote sources, in seconds.
     pub refresh_interval_secs: u64,
-    /// Bundled IDs to load. By default all bundles load only when there are no custom sources.
+    /// Bundled IDs to load. Without custom sources the four original defaults load.
     pub bundled_packs: Option<Vec<String>>,
 }
 

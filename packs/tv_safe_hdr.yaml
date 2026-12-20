@@ -1,0 +1,28 @@
+pack_id: tv_safe_hdr
+name: TV HDR compatibility
+domain: any
+rules:
+  - signal_key: tv_dv_only
+    tier: avoid
+    required_attributes:
+      dolby_vision_profile: dv_only
+    score_delta_hint: -120
+    badges: ["Dolby Vision required"]
+  - signal_key: tv_dv_hdr10
+    tier: compatible
+    required_attributes:
+      dolby_vision_profile: dv_hdr10
+    score_delta_hint: 14
+    badges: ["HDR10 fallback"]
+  - signal_key: tv_hdr10
+    tier: compatible
+    attribute_choices:
+      hdr_profile: [hdr10, hdr10_plus]
+    score_delta_hint: 12
+    badges: ["HDR10"]
+  - signal_key: tv_hd_audio
+    tier: limited
+    attribute_choices:
+      audio_codec: [truehd, dts-hd, dts-hd-ma, dtshd, dts_hd_ma]
+    score_delta_hint: -20
+    badges: ["HD audio"]

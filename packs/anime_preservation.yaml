@@ -1,0 +1,41 @@
+pack_id: anime_preservation
+name: Anime preservation
+domain: anime
+rules:
+  - signal_key: preservation_japanese
+    tier: audio
+    required_attributes:
+      audio_languages: ja
+    score_delta_hint: 16
+    badges: ["Japanese audio"]
+  - signal_key: preservation_english_subs
+    tier: subtitles
+    required_attributes:
+      subtitle_languages: en
+    score_delta_hint: 10
+    badges: ["English subtitles"]
+  - signal_key: preservation_dual
+    tier: audio
+    required_attributes:
+      dual_audio: "true"
+    score_delta_hint: 5
+    badges: ["Dual audio"]
+  - signal_key: preservation_disc
+    tier: archival
+    attribute_choices:
+      source: [remux, bluray]
+      audio_codec: [flac, truehd, dts-hd, dts-hd-ma]
+    score_delta_hint: 20
+    badges: ["Lossless audio"]
+  - signal_key: preservation_revision
+    tier: corrected
+    attribute_choices:
+      revision_tag: [v2, v3]
+    score_delta_hint: 4
+    badges: ["Updated edition"]
+  - signal_key: preservation_burned_in
+    tier: avoid
+    required_attributes:
+      tags: hardsub
+    score_delta_hint: -90
+    badges: ["Burned-in subtitles"]

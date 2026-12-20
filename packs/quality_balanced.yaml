@@ -1,0 +1,35 @@
+pack_id: quality_balanced
+name: Balanced quality
+domain: any
+rules:
+  - signal_key: quality_capture
+    tier: avoid
+    attribute_choices:
+      tags: [cam, ts]
+    score_delta_hint: -150
+    badges: ["Camera capture"]
+  - signal_key: quality_low
+    tier: avoid
+    required_attributes:
+      tags: lq
+    score_delta_hint: -60
+    badges: ["Low quality"]
+  - signal_key: quality_hardsub
+    tier: limited
+    required_attributes:
+      tags: hardsub
+    score_delta_hint: -40
+    badges: ["Burned-in subtitles"]
+  - signal_key: quality_revision
+    tier: corrected
+    attribute_choices:
+      revision_tag: [v2, v3, proper, repack]
+    score_delta_hint: 8
+    badges: ["Revised"]
+  - signal_key: quality_episode
+    tier: balanced
+    numeric_ranges:
+      per_episode_size_bytes: {min: 314572800, max: 4294967296}
+      bitrate_kbps: {min: 1500, max: 18000}
+    score_delta_hint: 6
+    badges: ["Balanced"]
