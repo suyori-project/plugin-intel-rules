@@ -17,17 +17,22 @@ name = "suyori-plugin-intel-rules"
 path = "src/main.rs"
 
 [dependencies]
+httpdate = "1"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_norway = "0.9"
 sha2 = "0.10"
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "706f8c5fb770a03749eb78b8d5dd9d7991fd05d8" }
-suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "706f8c5fb770a03749eb78b8d5dd9d7991fd05d8" }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "49a653e6f122072f9696fdc435bbb627a40523fa" }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "49a653e6f122072f9696fdc435bbb627a40523fa" }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 http = "1"

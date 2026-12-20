@@ -1,6 +1,6 @@
 //! Strict schema deserialization and linear-time regex compilation for declarative rule packs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -13,6 +13,13 @@ use crate::attributes::resolve_candidate_attribute;
 use crate::engine::CompiledRulePack;
 
 const MAX_REGEX_SIZE_BYTES: usize = 1 << 20;
+
+/// Limit aggregate work before compiling each source in the snapshot.
+#[derive(Default)]
+pub(super) struct CompileBudget {
+    bytes: usize,
+    patterns: usize,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +39,8 @@ struct RawRule {
     exclude_regex: Vec<String>,
     #[serde(default)]
     required_attributes: BTreeMap<String, String>,
+    #[serde(default)]
+    attribute_choices: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
 }
@@ -59,6 +68,7 @@ pub(crate) struct CompiledRule {
     match_any_regex: Vec<Regex>,
     exclude_regex: Vec<Regex>,
     required_attributes: BTreeMap<String, String>,
+    attribute_choices: BTreeMap<String, Vec<String>>,
     pub(crate) metadata: BTreeMap<String, String>,
 }
 
@@ -86,7 +96,13 @@ impl CompiledRule {
             }
         }
 
-        true
+        self.attribute_choices.iter().all(|(key, values)| {
+            resolve_candidate_attribute(candidate, key).is_some_and(|actual| {
+                values
+                    .iter()
+                    .any(|v| actual.trim().eq_ignore_ascii_case(v.trim()))
+            })
+        })
     }
 }
 
@@ -100,11 +116,23 @@ pub(crate) fn normalize_format(raw: &str) -> Result<&'static str, IntelRulesErro
     }
 }
 
-pub(crate) fn compile_pack(
+pub(super) fn compile_pack(
     raw_bytes: &[u8],
     format: &'static str,
     source_label: &str,
+    budget: &mut CompileBudget,
 ) -> Result<CompiledRulePack, IntelRulesError> {
+    if raw_bytes.len() > super::MAX_PACK_BYTES {
+        return Err(IntelRulesError::RulePack(
+            "rule pack exceeds 512 KiB".into(),
+        ));
+    }
+    budget.bytes += raw_bytes.len();
+    if budget.bytes > 4 * 1024 * 1024 {
+        return Err(IntelRulesError::RulePack(
+            "rule packs exceed 4 MiB in total".into(),
+        ));
+    }
     let raw_pack: RawRulePack = match format {
         "yaml" => serde_norway::from_slice(raw_bytes).map_err(|err| {
             IntelRulesError::RulePack(format!("failed to parse YAML pack `{source_label}`: {err}"))
@@ -140,6 +168,12 @@ pub(crate) fn compile_pack(
 
     let domain = parse_domain(raw_pack.domain.as_deref())?;
 
+    if !(1..=256).contains(&raw_pack.rules.len()) {
+        return Err(IntelRulesError::RulePack(
+            "expected 1 to 256 rules per pack".into(),
+        ));
+    }
+    let mut keys = BTreeSet::new();
     let mut rules = Vec::with_capacity(raw_pack.rules.len());
     for (idx, raw_rule) in raw_pack.rules.into_iter().enumerate() {
         let signal_key = raw_rule.signal_key.trim().to_owned();
@@ -148,16 +182,48 @@ pub(crate) fn compile_pack(
                 "pack `{pack_id}` rule[{idx}] must declare a non-empty signal_key"
             )));
         }
+        if !keys.insert(signal_key.clone())
+            || raw_rule.metadata.contains_key("pack_id")
+            || raw_rule.metadata.contains_key("pack_revision")
+        {
+            return Err(IntelRulesError::RulePack(format!(
+                "pack `{pack_id}` rule[{idx}] repeats a signal key or sets reserved pack metadata"
+            )));
+        }
+        if raw_rule
+            .required_attributes
+            .iter()
+            .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty())
+            || raw_rule.attribute_choices.iter().any(|(key, choices)| {
+                key.trim().is_empty()
+                    || choices.is_empty()
+                    || choices.iter().any(|v| v.trim().is_empty())
+                    || raw_rule.required_attributes.contains_key(key)
+            })
+        {
+            return Err(IntelRulesError::RulePack(format!(
+                "pack `{pack_id}` rule[{idx}] has empty or conflicting attribute choices"
+            )));
+        }
         if raw_rule.match_all_regex.is_empty()
             && raw_rule.match_any_regex.is_empty()
             && raw_rule.required_attributes.is_empty()
+            && raw_rule.attribute_choices.is_empty()
         {
             return Err(IntelRulesError::RulePack(format!(
                 "pack `{pack_id}` rule `{signal_key}` must specify at least one matcher \
-                 (match_all_regex, match_any_regex, or required_attributes)"
+                 (match_all_regex, match_any_regex, required_attributes, or attribute_choices)"
             )));
         }
 
+        budget.patterns += raw_rule.match_all_regex.len()
+            + raw_rule.match_any_regex.len()
+            + raw_rule.exclude_regex.len();
+        if budget.patterns > 128 {
+            return Err(IntelRulesError::RulePack(
+                "rule packs exceed 128 regex patterns in total".into(),
+            ));
+        }
         let match_all_regex = compile_regex_list(&raw_rule.match_all_regex, &pack_id, &signal_key)?;
         let match_any_regex = compile_regex_list(&raw_rule.match_any_regex, &pack_id, &signal_key)?;
         let exclude_regex = compile_regex_list(&raw_rule.exclude_regex, &pack_id, &signal_key)?;
@@ -171,6 +237,7 @@ pub(crate) fn compile_pack(
             match_any_regex,
             exclude_regex,
             required_attributes: raw_rule.required_attributes,
+            attribute_choices: raw_rule.attribute_choices,
             metadata: raw_rule.metadata,
         });
     }
@@ -193,8 +260,14 @@ fn compile_regex_list(
 ) -> Result<Vec<Regex>, IntelRulesError> {
     let mut compiled = Vec::with_capacity(patterns.len());
     for pat in patterns {
+        if pat.trim().is_empty() || pat.len() > 4096 {
+            return Err(IntelRulesError::RulePack(
+                "expected a non-blank regex of at most 4096 bytes".into(),
+            ));
+        }
         let re = RegexBuilder::new(pat)
             .size_limit(MAX_REGEX_SIZE_BYTES)
+            .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
             .build()
             .map_err(|err| {
                 IntelRulesError::RulePack(format!(

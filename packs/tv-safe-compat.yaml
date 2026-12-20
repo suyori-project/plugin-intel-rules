@@ -1,0 +1,37 @@
+pack_id: tv-safe-compat
+name: Television compatibility
+domain: show
+rules:
+  - signal_key: tv_avc_aac
+    tier: compatibility
+    score_delta_hint: 10
+    badges: ["AVC + AAC"]
+    required_attributes:
+      video_codec: h264
+      audio_codec: aac
+      hdr: sdr
+    attribute_choices:
+      resolution: ["720p", "1080p"]
+  - signal_key: tv_avc_dolby
+    tier: compatibility
+    score_delta_hint: 8
+    badges: ["AVC + Dolby"]
+    required_attributes:
+      video_codec: h264
+      hdr: sdr
+    attribute_choices:
+      resolution: ["720p", "1080p"]
+      audio_codec: ["ac3", "eac3", "dd+", "ddp"]
+  - signal_key: tv_10bit_hevc
+    tier: modern
+    score_delta_hint: 0
+    badges: ["HEVC 10-bit"]
+    required_attributes:
+      video_codec: hevc
+      bit_depth: "10"
+  - signal_key: tv_low_quality_capture
+    tier: low
+    score_delta_hint: -80
+    badges: ["Camera capture"]
+    required_attributes:
+      source: cam

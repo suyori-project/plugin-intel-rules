@@ -1,0 +1,88 @@
+pack_id: shows-trash
+name: Episodic source quality
+domain: show
+rules:
+  - signal_key: full_hd
+    tier: quality
+    score_delta_hint: 15
+    badges: ["1080p"]
+    required_attributes:
+      resolution: "1080p"
+  - signal_key: ultra_hd
+    tier: quality
+    score_delta_hint: 16
+    badges: ["2160p"]
+    required_attributes:
+      resolution: "2160p"
+  - signal_key: remux_source
+    tier: archival
+    score_delta_hint: 19
+    badges: ["Remux"]
+    required_attributes:
+      source: "remux"
+  - signal_key: disc_source
+    tier: quality
+    score_delta_hint: 13
+    badges: ["Blu-ray"]
+    required_attributes:
+      source: "bluray"
+  - signal_key: web_source
+    tier: quality
+    score_delta_hint: 17
+    badges: ["WEB-DL"]
+    required_attributes:
+      source: "web-dl"
+  - signal_key: hdr10_video
+    tier: dynamic_range
+    score_delta_hint: 8
+    badges: ["HDR10"]
+    attribute_choices:
+      hdr: ["hdr10", "hdr10_plus", "HDR10+"]
+  - signal_key: dolby_vision
+    tier: dynamic_range
+    score_delta_hint: 7
+    badges: ["Dolby Vision"]
+    attribute_choices:
+      hdr: ["dolby_vision", "dv", "dovi"]
+  - signal_key: lossless_audio
+    tier: archival
+    score_delta_hint: 9
+    badges: ["Lossless"]
+    attribute_choices:
+      audio_codec: ["flac", "truehd", "dts-hd ma", "dts-hd-ma"]
+  - signal_key: enhanced_audio
+    tier: audio
+    score_delta_hint: 10
+    badges: ["DD+"]
+    attribute_choices:
+      audio_codec: ["eac3", "e-ac-3", "ddp", "dd+"]
+  - signal_key: aac_audio
+    tier: audio
+    score_delta_hint: 4
+    badges: ["AAC"]
+    required_attributes:
+      audio_codec: "aac"
+  - signal_key: sdr_video
+    tier: compatibility
+    score_delta_hint: 5
+    badges: ["SDR"]
+    required_attributes:
+      hdr: "sdr"
+  - signal_key: dual_audio
+    tier: language
+    score_delta_hint: 8
+    badges: ["Dual Audio"]
+    required_attributes:
+      dual_audio: "true"
+  - signal_key: group_tier_1
+    tier: tier_1
+    score_delta_hint: 12
+    badges: ["Group 1"]
+    attribute_choices:
+      release_group: ["NTb", "FLUX"]
+  - signal_key: group_tier_2
+    tier: tier_2
+    score_delta_hint: 6
+    badges: ["Group 2"]
+    attribute_choices:
+      release_group: ["TOMMY", "ETHEL"]
